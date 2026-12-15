@@ -1,54 +1,62 @@
+SN_INSTANCE_URL=https://geaerospaceqa.service-now.com
+
+SN_FUNCTIONAL_SSO=your_fsso_username
+
+SN_PASSWORD=your_fsso_password
+
 
 import os
 import requests
 from dotenv import load_dotenv
+from requests.auth import HTTPBasicAuth
 
 load_dotenv()
 
-TOKEN_URL = os.getenv("SN_TOKEN_URL")
-BASE_URL = os.getenv("SN_BASE_URL")
+BASE_URL = os.getenv("SN_INSTANCE_URL")
+USERNAME = os.getenv("SN_FUNCTIONAL_SSO")
+PASSWORD = os.getenv("SN_PASSWORD")
 
-QUERY_URL = BASE_URL.rstrip("/") + "/query"
+if not all([BASE_URL, USERNAME, PASSWORD]):
+    raise RuntimeError("Missing connection configuration")
 
+# Read-only REST API test
+URL = BASE_URL.rstrip("/") + "/api/now/table/task"
 
-def test_connection(name, url, method):
+headers = {
+    "Accept": "application/json"
+}
 
-    print(f"\nTesting {name}...")
+params = {
+    "sysparm_limit": 1,
+    "sysparm_fields": "number,active,state"
+}
 
-    try:
-        response = requests.request(
-            method=method,
-            url=url,
-            timeout=30,
-            allow_redirects=False
-        )
+try:
+    print("Connecting to ServiceNow Non-Prod...")
 
-        print("Status Code:", response.status_code)
-        print("HTTP response received")
-        print("Response Time:",
-              response.elapsed.total_seconds())
+    response = requests.get(
+        URL,
+        auth=HTTPBasicAuth(USERNAME, PASSWORD),
+        headers=headers,
+        params=params,
+        timeout=30,
+        allow_redirects=False
+    )
 
-    except requests.exceptions.SSLError:
-        print("SSL certificate error")
+    print("Status Code:", response.status_code)
 
-    except requests.exceptions.Timeout:
-        print("Connection timed out")
+    if response.status_code == 200:
+        print("ServiceNow connection successful!")
+        print("Response:", response.json())
 
-    except requests.exceptions.ConnectionError:
-        print("Network connection failed")
+    elif response.status_code == 401:
+        print("Authentication failed")
 
-    except requests.exceptions.RequestException:
-        print("Request failed")
+    elif response.status_code == 403:
+        print("Access forbidden - check permissions")
 
+    else:
+        print("Connection test unsuccessful")
 
-test_connection(
-    "OAuth Server",
-    TOKEN_URL,
-    "POST"
-)
-
-test_connection(
-    "ServiceNow QA",
-    QUERY_URL,
-    "GET"
-)
+except requests.exceptions.RequestException as e:
+    print("Connection Error:", type(e).__name__)
