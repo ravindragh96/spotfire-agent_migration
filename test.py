@@ -1,109 +1,217 @@
+SN_TOKEN_URL=https://stageauth.sso.geaerospace.com/fss/as/token.oauth2
 
+SN_BASE_URL=https://api-ext.stage.apps.geaerospace.com/aerospace/servicenowqa/v1/custom_get_requests/query
+
+SN_FUNCTIONAL_SSO=your_functional_sso
+
+SN_CLIENT_ID=your_client_id
+
+SN_CLIENT_SECRET=your_client_secret
+
+
+#config.py
 import os
-import requests
 from dotenv import load_dotenv
-from requests.auth import HTTPBasicAuth
 
 load_dotenv()
 
 TOKEN_URL = os.getenv("SN_TOKEN_URL")
-BASE_URL = os.getenv("SN_INSTANCE_URL")
-FSSO = os.getenv("SN_FUNCTIONAL_SSO")
-PASSWORD = os.getenv("SN_PASSWORD")
+CUSTOM_GET_QUERY_URL = os.getenv("SN_BASE_URL")
+FUNCTIONAL_SSO = os.getenv("SN_FUNCTIONAL_SSO")
 
-# ==========================================
-# TEST 1: TOKEN SERVER CONNECTIVITY
-# ==========================================
+CLIENT_ID = os.getenv("SN_CLIENT_ID")
+CLIENT_SECRET = os.getenv("SN_CLIENT_SECRET")
 
-def test_token_server():
+PAGE_LIMIT = 100
+MAX_PAGES = 10
 
-    print("\nTesting Token Server...")
+required_config = {
+    "SN_TOKEN_URL": TOKEN_URL,
+    "SN_BASE_URL": CUSTOM_GET_QUERY_URL,
+    "SN_FUNCTIONAL_SSO": FUNCTIONAL_SSO,
+    "SN_CLIENT_ID": CLIENT_ID,
+    "SN_CLIENT_SECRET": CLIENT_SECRET
+}
 
-    try:
-        response = requests.post(
-            TOKEN_URL,
-            data={
-                "grant_type": "client_credentials",
-                "scope": "api"
-            },
-            timeout=30,
-            allow_redirects=False
+for key, value in required_config.items():
+    if not value:
+        raise RuntimeError(f"Missing configuration: {key}")
+
+
+#servicenow_connect.py
+import requests
+from datetime import datetime, timedelta, timezone
+
+from config import (
+    TOKEN_URL,
+    CUSTOM_GET_QUERY_URL,
+    FUNCTIONAL_SSO,
+    CLIENT_ID,
+    CLIENT_SECRET,
+    PAGE_LIMIT
+)
+
+_token = None
+_token_expiry = datetime.min.replace(tzinfo=timezone.utc)
+
+
+# ==========================================================
+# GENERATE ACCESS TOKEN
+# ==========================================================
+
+def get_token():
+
+    global _token, _token_expiry
+
+    if _token and datetime.now(timezone.utc) < _token_expiry:
+        return _token
+
+    payload = {
+        "grant_type": "client_credentials",
+        "scope": "api",
+        "response_type": "json"
+    }
+
+    headers = {
+        "Content-Type": "application/x-www-form-urlencoded",
+        "Accept": "application/json"
+    }
+
+    print("Requesting OAuth access token...")
+
+    response = requests.post(
+        TOKEN_URL,
+        auth=(CLIENT_ID, CLIENT_SECRET),
+        data=payload,
+        headers=headers,
+        timeout=30,
+        allow_redirects=False
+    )
+
+    print("Token API status code:", response.status_code)
+
+    if response.status_code != 200:
+        raise RuntimeError(
+            f"OAuth token request failed: {response.status_code}"
         )
 
-        print("Token Server Status:",
-              response.status_code)
+    token_json = response.json()
+    access_token = token_json.get("access_token")
 
-        print("Token server HTTP response received")
+    if not access_token:
+        raise RuntimeError("Access token not found")
 
-    except requests.exceptions.RequestException as e:
-        print("Token Server Error:", type(e).__name__)
+    expires = int(token_json.get("expires_in", 3600))
+
+    _token = access_token
+
+    _token_expiry = datetime.now(timezone.utc) + timedelta(
+        seconds=max(expires - 60, 0)
+    )
+
+    print("Access token generated successfully")
+
+    return _token
 
 
-# ==========================================
-# TEST 2: SERVICENOW CONNECTION
-# ==========================================
+# ==========================================================
+# BUILD HEADERS
+# ==========================================================
 
-def test_servicenow():
+def get_headers(token):
 
-    print("\nTesting ServiceNow Connection...")
+    return {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/json"
+    }
 
-    if not FSSO or not PASSWORD:
-        print("FSSO credentials missing")
-        return
 
-    url = BASE_URL.rstrip("/") + "/api/now/table/task"
+# ==========================================================
+# SERVICENOW QUERY
+# ==========================================================
 
-    try:
-        response = requests.get(
-            url,
-            auth=HTTPBasicAuth(FSSO, PASSWORD),
-            headers={
-                "Accept": "application/json"
-            },
-            params={
-                "sysparm_limit": 1,
-                "sysparm_fields": "number"
-            },
-            timeout=30,
-            allow_redirects=False
+def run_query(table, encoded_query="", fields=None,
+              offset=0, limit=PAGE_LIMIT):
+
+    token = get_token()
+
+    params = {
+        "sso": FUNCTIONAL_SSO,
+        "table": table,
+        "offset": offset,
+        "limit": limit,
+        "view_type": "display"
+    }
+
+    if encoded_query:
+        params["encoded_query"] = encoded_query
+
+    if fields:
+        params["fields"] = ",".join(fields)
+
+    print("Connecting to QA ServiceNow...")
+    print("Table:", table)
+
+    response = requests.get(
+        CUSTOM_GET_QUERY_URL,
+        headers=get_headers(token),
+        params=params,
+        timeout=60,
+        allow_redirects=False
+    )
+
+    print("ServiceNow API status code:", response.status_code)
+
+    if response.status_code != 200:
+        raise RuntimeError(
+            f"ServiceNow API request failed: {response.status_code}"
         )
 
-        print("ServiceNow Status:",
-              response.status_code)
-
-        if response.status_code == 200:
-            data = response.json()
-
-            if "result" in data:
-                print("ServiceNow API connection successful")
-                print("Records received:",
-                      len(data["result"]))
-            else:
-                print("Unexpected response format")
-
-        elif response.status_code == 401:
-            print("Authentication failed")
-
-        elif response.status_code == 403:
-            print("Access denied")
-
-        else:
-            print("API connection unsuccessful")
-
-    except (requests.exceptions.RequestException,
-            ValueError) as e:
-        print("ServiceNow Error:", type(e).__name__)
+    return response.json()
 
 
-# ==========================================
-# MAIN EXECUTION
-# ==========================================
+#test_connection.py
+from servicenow_connect import get_token
 
-if __name__ == "__main__":
+try:
 
-    print("=" * 50)
-    print("SERVICENOW NON-PROD CONNECTION TEST")
-    print("=" * 50)
+    print("Starting ServiceNow authentication test")
+    print("-" * 50)
 
-    test_token_server()
-    test_servicenow()
+    token = get_token()
+
+    if token:
+        print("OAuth authentication: SUCCESS")
+        print("Access token received")
+
+except Exception as e:
+
+    print("Authentication: FAILED")
+    print("Error:", str(e))
+
+
+
+#test_connection.py
+from servicenow_connect import get_token, run_query
+
+try:
+
+    print("STEP 1: OAuth Authentication")
+
+    get_token()
+
+    print("\nSTEP 2: QA ServiceNow Connectivity")
+
+    result = run_query(
+        table="sc_task",
+        fields=["number"],
+        limit=1
+    )
+
+    print("\nAPI Connection: SUCCESS")
+    print("Response:", result)
+
+except Exception as e:
+
+    print("\nConnection: FAILED")
+    print("Error:", str(e))
