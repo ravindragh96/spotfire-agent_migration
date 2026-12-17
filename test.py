@@ -1,3 +1,144 @@
+
+import os
+import json
+import requests
+from dotenv import load_dotenv
+
+load_dotenv()
+
+# ==========================================================
+# CONNECTION CONFIGURATION
+# ==========================================================
+
+TOKEN_URL = os.getenv("SN_TOKEN_URL")
+QUERY_URL = os.getenv("SN_BASE_URL")
+
+CLIENT_ID = os.getenv("SN_CLIENT_ID")
+CLIENT_SECRET = os.getenv("SN_CLIENT_SECRET")
+FUNCTIONAL_SSO = os.getenv("SN_FUNCTIONAL_SSO")
+
+# ==========================================================
+# STEP 1: GENERATE ACCESS TOKEN
+# ==========================================================
+
+def get_token():
+
+    params = {
+        "grant_type": "client_credentials",
+        "scope": "api"
+    }
+
+    headers = {
+        "Accept": "application/json",
+        "Content-Type": "application/x-www-form-urlencoded"
+    }
+
+    response = requests.post(
+        TOKEN_URL,
+        params=params,
+        auth=(CLIENT_ID, CLIENT_SECRET),
+        headers=headers,
+        timeout=30,
+        allow_redirects=False
+    )
+
+    print("Token API Status:", response.status_code)
+
+    if response.status_code != 200:
+        raise RuntimeError(
+            f"Token generation failed: {response.status_code}"
+        )
+
+    token = response.json().get("access_token")
+
+    if not token:
+        raise RuntimeError("Access token not found")
+
+    print("Access token generated successfully")
+
+    return token
+
+
+# ==========================================================
+# STEP 2: FETCH ACTIVE INCIDENTS
+# ==========================================================
+
+def fetch_incidents(token):
+
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/json",
+        "Content-Type": "application/json"
+    }
+
+    params = {
+        "sso": FUNCTIONAL_SSO,
+        "table": "incident",
+        "encoded_query": "active=true",
+        "offset": 0,
+        "limit": 5,
+        "view_type": "display",
+        "fields": "number,short_description,state,active"
+    }
+
+    response = requests.get(
+        QUERY_URL,
+        headers=headers,
+        params=params,
+        timeout=60,
+        allow_redirects=False
+    )
+
+    print("ServiceNow API Status:", response.status_code)
+
+    if response.status_code != 200:
+
+        print("Allowed Methods:", response.headers.get("Allow"))
+
+        raise RuntimeError(
+            f"GET request failed: {response.status_code}"
+        )
+
+    print("ServiceNow QA connection successful")
+
+    return response.json()
+
+
+# ==========================================================
+# MAIN EXECUTION
+# ==========================================================
+
+if __name__ == "__main__":
+
+    try:
+
+        print("=" * 50)
+        print("STEP 1: OAuth Authentication")
+        print("=" * 50)
+
+        token = get_token()
+
+        print("\n" + "=" * 50)
+        print("STEP 2: Fetch ServiceNow Incidents")
+        print("=" * 50)
+
+        result = fetch_incidents(token)
+
+        print("\nIncident Records:")
+        print(json.dumps(result, indent=4))
+
+        records = result.get("results", [])
+
+        print("\nTotal records fetched:", len(records))
+
+    except Exception as e:
+
+        print("\nExecution failed:", str(e))
+######################################################
+
+
+
+
 SN_TOKEN_URL=https://stageauth.sso.geaerospace.com/fss/as/token.oauth2
 
 SN_BASE_URL=https://api-ext.stage.apps.geaerospace.com/aerospace/servicenowqa/v1/custom_get_requests/query
