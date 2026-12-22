@@ -1,3 +1,27 @@
+[
+  {
+    "Ticket_Number": "SCTASK00201581",
+    "Parent_RITM_Number": "RITM00240664",
+    "Parent_REQ_Number": "REQ00231141",
+    "Catalog_Item": "Spotfire Migration Request",
+    "Short_Description": "Spotfire Migration - Non-Vault: Non-Prod to Prod",
+    "Include_Spotfire_Objects": "Yes",
+    "Library_Path_Of_DXP_Dashboard": "true",
+    "State": "Open",
+    "Assignment_Group": "@Aerospace spotfire ops",
+    "Assigned_To": "",
+    "Opened_By": "Shinde, Kushal (503277007)",
+    "Requested_For": "Shinde, Kushal (503277007)",
+    "Opened_At": "12/21/2026 03:06:26 PM",
+    "Updated_On": "12/21/2026 03:06:26 PM",
+    "Sys_ID": "5101d66dc3915f142599d9deb001310c"
+  }
+]
+
+
+
+
+
 """Fetch Spotfire migration tickets from ServiceNow and save them to JSON.
 
     python fetch_migration_tickets.py --task SCTASK00201581   # check one ticket, save nothing
