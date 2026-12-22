@@ -1,13 +1,15 @@
-"""Read-only Spotfire migration candidate retrieval from ServiceNow QA.
+"""Read-only QA Spotfire migration candidate retrieval.
 
-Keep this file beside servicenow_connector.py and .env.
-Run: python fetch_tickets.py
-Optional: python fetch_tickets.py --hours 72
-Output: output/migration_tickets.json (candidate snapshot, not an execution queue).
+Use the existing servicenow_connector.py and authorized .env credentials.
+python fetch_tickets.py --tasks-only  # isolate the sc_task request
+python fetch_tickets.py               # tasks + parent RITMs
+python fetch_tickets.py --hours 72
 """
 
 import argparse
 import json
+import os
+import re
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -15,203 +17,303 @@ import requests
 
 from servicenow_connector import ServiceNowClient, ServiceNowError
 
-TABLE = "sc_req_item"
 ASSIGNMENT_GROUP = "@Aerospace spotfire ops"
-CATALOG_ITEM = "Spotfire Migration Request"
+ITEM_NAME = "Spotfire Migration Request"
 SHORT_DESCRIPTION = "Spotfire Migration - Non-Vault: Non-Prod to Prod"
-OPEN_STATE = "Open"  # Display label; verify on QA RITM records.
-PAGE_LIMIT = 100
+TASK_FIELDS = (
+    "number,request_item,request,parent,short_description,state,"
+    "assignment_group,assigned_to,opened_by,requested_for,opened_at,sys_updated_on,sys_id"
+)
+PAGE_LIMIT = 1000
+TIMEOUT_SECONDS = 120
 MAX_PAGES = 100
-TIMEOUT_SECONDS = 60
-OUTPUT_FILE = Path(__file__).resolve().parent / "output" / "migration_tickets.json"
+RITM_BATCH_SIZE = 100
+OUTPUT_DIR = Path(__file__).resolve().parent / "output"
 
 
 def build_query(hours=24):
-    """Use the custom gateway's encoded query, rooted at sc_req_item."""
-    if hours < 1:
-        raise ValueError("Lookback hours must be positive.")
-    return "^".join([
-        f"assignment_group.name={ASSIGNMENT_GROUP}",
-        f"cat_item.name={CATALOG_ITEM}",
-        f"short_description={SHORT_DESCRIPTION}",
-        f"sys_updated_on>=javascript:gs.hoursAgoStart({hours})",
-        "ORDERBYsys_id",
-    ])
+    return (
+        f"assignment_group.name={ASSIGNMENT_GROUP}"
+        f"^request_item.cat_item.name={ITEM_NAME}"
+        f"^short_description={SHORT_DESCRIPTION}"
+        f"^sys_updated_on>=javascript:gs.hoursAgoStart({hours})"
+    )
 
 
-def display_value(value):
-    """Handle plain display strings and reference/display objects."""
+def val_str(value):
     if isinstance(value, dict):
-        value = value.get("display_value")
-    return str(value or "").strip()
+        value = value.get("display_value") or value.get("value")
+    return "" if value is None else str(value).strip()
 
 
 def same(value, expected):
-    return display_value(value).casefold() == expected.casefold()
+    return val_str(value).casefold() == expected.casefold()
 
 
-def get_page(client, query, offset):
+def fetch_records(client, table, query, fields=""):
+    """Mirror the manager's custom API: cursor paging and nested result object."""
     params = {
         "sso": client.functional_sso,
-        "table": TABLE,
-        "encoded_query": query,
-        "offset": offset,
-        "limit": PAGE_LIMIT,
+        "table": table,
         "view_type": "display",
+        "limit": PAGE_LIMIT,
+        "paging": "cursor",
+        "cursor_order": "asc",
+        "encoded_query": query,
     }
-    # The connector supplies and refreshes the Bearer token.
-    response = client.get_session().get(
-        client.query_url,
-        params=params,
-        timeout=TIMEOUT_SECONDS,
-        allow_redirects=False,
-    )
-    print(f"GET {TABLE}, offset={offset}: HTTP {response.status_code}")
-    if response.status_code != 200:
-        print("Allowed methods:", response.headers.get("Allow", "Not supplied"))
-        if response.status_code == 403:
-            print("Check QA authorization for the table, fields and query.")
-        raise ServiceNowError(f"ServiceNow GET failed (HTTP {response.status_code}).")
-    body = response.json()
-    if not isinstance(body, dict):
-        raise ServiceNowError("Unexpected API response: expected a JSON object.")
-    rows = body.get("results", body.get("result"))
-    if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
-        raise ServiceNowError("Expected a list of records in results or result.")
-    return body, rows
-
-
-def next_page_offset(body, rows, offset):
-    """Prefer gateway pagination information; otherwise advance by page size."""
-    pagination = body.get("pagination")
-    if pagination is not None and not isinstance(pagination, dict):
-        raise ServiceNowError("Unexpected pagination metadata.")
-    metadata = pagination or {}
-    if "next_offset" in metadata:
-        next_offset = metadata["next_offset"]
-    elif "next_offset" in body:
-        next_offset = body["next_offset"]
-    else:
-        if len(rows) < PAGE_LIMIT:
-            return None
-        next_offset = offset + len(rows)
-    if next_offset is None:
-        return None
-    next_offset = int(next_offset)
-    if not rows or next_offset <= offset:
-        raise ServiceNowError("Invalid pagination: offset did not advance.")
-    return next_offset
-
-
-def fetch_tickets(client, hours=24):
-    query = build_query(hours)
-    print("Table:", TABLE)
-    print("Encoded query:", query)
+    if fields:
+        params["fields"] = fields
 
     records = []
-    seen = set()
-    offset = 0
+    seen_cursors = set()
+    seen_records = set()
 
     for page in range(1, MAX_PAGES + 1):
-        print(f"\nFetching page {page}")
-        body, rows = get_page(client, query, offset)
-        print("Records on page:", len(rows))
-
-        for row in rows:
-            number = display_value(row.get("number"))
-            if not number:
-                raise ServiceNowError("Record has no readable request number.")
-            if number in seen:
-                raise ServiceNowError(
-                    "Duplicate record encountered; check gateway pagination."
-                )
-            seen.add(number)
-            records.append(row)
-
-        next_offset = next_page_offset(body, rows, offset)
-        if next_offset is None:
-            return records
-        offset = next_offset
-
-    raise ServiceNowError("Maximum page count reached. No partial snapshot saved.")
-
-
-def filter_open_requests(records):
-    """Recheck the returned display values; do not assume Open's raw numeric code."""
-    candidates = []
-    for row in records:
-        checks = {
-            "state": (row.get("state"), OPEN_STATE),
-            "assignment_group": (
-                row.get("assignment_group.name") or row.get("assignment_group"),
-                ASSIGNMENT_GROUP,
-            ),
-            "cat_item": (
-                row.get("cat_item.name") or row.get("cat_item"),
-                CATALOG_ITEM,
-            ),
-            "short_description": (row.get("short_description"), SHORT_DESCRIPTION),
+        headers = {
+            "Authorization": f"Bearer {client.get_token()}",
+            "Accept": "application/json",
         }
 
-        missing = [name for name, (value, _) in checks.items()
-                   if not display_value(value)]
-        if missing:
-            raise ServiceNowError(
-                f"{display_value(row.get('number'))}: missing readable field(s): "
-                + ", ".join(missing)
-            )
+        # Use the existing connector's exact configured URL and cached token.
+        # Match the manager's standalone GET, but keep TLS verification enabled.
+        response = requests.get(
+            client.query_url,
+            headers=headers,
+            params=params,
+            timeout=TIMEOUT_SECONDS,
+            allow_redirects=False,
+        )
 
-        if all(same(value, expected) for value, expected in checks.values()):
-            candidates.append(row)
-        else:
-            print("Skipping nonmatching request:", display_value(row.get("number")))
+        print(f"GET {table} | page {page} | HTTP {response.status_code}")
+        if response.status_code != 200:
+            if response.status_code == 403:
+                print("Forbidden: check access for this table and the configured FSSO.")
+            for name in ("X-Request-ID", "X-Correlation-ID", "Allow"):
+                if response.headers.get(name):
+                    print(f"{name}: {response.headers[name]}")
+            raise ServiceNowError(f"GET {table} failed: HTTP {response.status_code}")
 
+        body = response.json()
+        result = body.get("result") if isinstance(body, dict) else None
+        if not isinstance(result, dict):
+            raise ServiceNowError(f"{table}: expected response.result object.")
+
+        page_rows = result.get("results")
+        paging = result.get("pagination")
+        if not isinstance(page_rows, list) or not isinstance(paging, dict):
+            raise ServiceNowError(f"{table}: missing results or pagination.")
+        if not isinstance(paging.get("has_more"), bool):
+            raise ServiceNowError(f"{table}: invalid pagination.has_more.")
+
+        for row in page_rows:
+            if not isinstance(row, dict):
+                raise ServiceNowError(f"{table}: invalid record.")
+            identity = val_str(row.get("sys_id")) or val_str(row.get("number"))
+            if not identity or identity in seen_records:
+                raise ServiceNowError(f"{table}: missing or duplicate record ID.")
+            seen_records.add(identity)
+            records.append(row)
+
+        print("Records on page:", len(page_rows))
+        if not paging["has_more"]:
+            return records
+
+        cursor = paging.get("next_cursor")
+        if not isinstance(cursor, str) or not cursor or cursor in seen_cursors:
+            raise ServiceNowError(f"{table}: missing or repeated next_cursor.")
+        seen_cursors.add(cursor)
+        params["cursor"] = cursor
+
+    raise ServiceNowError(f"{table}: page safety limit exceeded; no partial output saved.")
+
+
+def open_tasks(tasks):
+    """Apply Open state locally, without assuming a raw numeric state."""
+    candidates = []
+    for task in tasks:
+        if not all(val_str(task.get(k)) for k in
+                   ("number", "state", "assignment_group", "short_description")):
+            raise ServiceNowError("Task is missing required readable filter fields.")
+        if (same(task.get("state"), "Open")
+                and same(task.get("assignment_group"), ASSIGNMENT_GROUP)
+                and same(task.get("short_description"), SHORT_DESCRIPTION)):
+            candidates.append(task)
     return candidates
 
 
-def save_json(records, fetched_count, hours):
-    """Atomically replace a read-only candidate snapshot after successful retrieval."""
-    payload = {
-        "table": TABLE,
-        "fetched_at_utc": datetime.now(timezone.utc).isoformat(),
-        "encoded_query": build_query(hours),
-        "lookback_hours": hours,
-        "total_fetched": fetched_count,
-        "total_records": len(records),
-        "results": records,
+def parent_ritm(task):
+    for field in ("request_item", "parent"):
+        number = val_str(task.get(field))
+        if re.fullmatch(r"RITM\d+", number, re.IGNORECASE):
+            return number.upper()
+    return ""
+
+
+def flatten_variables(record):
+    """Read the two variable layouts in the manager's example."""
+    variables = record.get("variables")
+    if not isinstance(variables, (dict, list)):
+        return {}
+    flat = {}
+    if isinstance(variables, dict):
+        entries = variables.items()
+    else:
+        entries = (("", value) for value in variables)
+    for key, value in entries:
+        names = [key]
+        if isinstance(value, dict):
+            names.extend(value.get(name) for name in
+                         ("question_text", "label", "name"))
+        for name in names:
+            if name:
+                flat[str(name).strip().casefold()] = val_str(value)
+    return flat
+
+
+def get_ritm_details(client, tasks):
+    numbers = sorted({parent_ritm(t) for t in tasks} - {""})
+    details = {}
+    for i in range(0, len(numbers), RITM_BATCH_SIZE):
+        batch = numbers[i:i + RITM_BATCH_SIZE]
+        query = "numberIN" + ",".join(batch)
+        # Do not restrict fields; catalog variables may be present on RITMs.
+        for row in fetch_records(client, "sc_req_item", query):
+            number = val_str(row.get("number")).upper()
+            if number not in batch or number in details:
+                raise ServiceNowError("RITM query returned an unexpected record.")
+            details[number] = row
+    return details
+
+
+def configured_fields(name):
+    return {part.strip().casefold() for part in os.getenv(name, "").split(",")
+            if part.strip()}
+
+
+def library_paths(flat):
+    """Extract only path-like values from relevant variables, never true/false."""
+    allowed = configured_fields("SN_FOLDER_PATH_FIELDS")
+    paths = []
+    for key, value in flat.items():
+        if allowed:
+            matches = key in allowed
+        else:
+            matches = ("path" in key and ("library" in key or "dxp" in key
+                                          or "spotfire" in key))
+        if not matches:
+            continue
+        for path in re.split(r"[\r\n;]+", value):
+            path = path.strip()
+            if (path.casefold() in {"true", "false", "yes", "no", ""}
+                    or path.startswith(("http://", "https://"))
+                    or not ("/" in path or "\\" in path)):
+                continue
+            if path not in paths:
+                paths.append(path)
+    return paths
+
+
+def map_task(task, ritm_map):
+    number = parent_ritm(task)
+    ritm = ritm_map.get(number, {})
+    flat = flatten_variables(ritm)
+    paths = library_paths(flat)
+    # Never guess approval, Goal ID, or a path from unrelated form fields.
+    goals = configured_fields("SN_GOAL_ID_FIELDS") or {"goal id", "goal_id"}
+    goal_values = sorted({v for k, v in flat.items() if k in goals and v})
+    goal_id = goal_values[0] if len(goal_values) == 1 else ""
+    include = next((value for key, value in flat.items()
+                    if "spotfire" in key and "object" in key), "")
+    item_verified = same(ritm.get("cat_item"), ITEM_NAME)
+    return {
+        "Ticket_Number": val_str(task.get("number")),
+        "Parent_RITM_Number": number,
+        "Parent_REQ_Number": val_str(task.get("request")) or val_str(ritm.get("request")),
+        "Catalog_Item": val_str(ritm.get("cat_item")),
+        "Catalog_Item_Verified": item_verified,
+        "Short_Description": val_str(task.get("short_description")),
+        "Include_Spotfire_Objects": include,
+        "Library_Path_Of_DXP_Dashboard": paths[0] if len(paths) == 1 else "",
+        "Folder_Paths": paths,
+        "Goal_ID": goal_id,
+        "State": val_str(task.get("state")),
+        "Approval": val_str(ritm.get("approval")),
+        "Assignment_Group": val_str(task.get("assignment_group")),
+        "Assigned_To": val_str(task.get("assigned_to")),
+        "Opened_By": val_str(task.get("opened_by")) or val_str(ritm.get("opened_by")),
+        "Requested_For": val_str(task.get("requested_for")) or val_str(ritm.get("requested_for")),
+        "Opened_At": val_str(task.get("opened_at")),
+        "Updated_On": val_str(task.get("sys_updated_on")),
+        "Sys_ID": val_str(task.get("sys_id")),
+        "Status": "candidate_only",
+        "Validation_Issues": [
+            message for condition, message in [
+                (not ritm, "Parent RITM details unavailable"),
+                (not item_verified, "Catalog item not verified"),
+                (not paths, "DXP library path missing or unrecognized"),
+                (len(paths) > 1, "Multiple paths require review"),
+                (not goal_id, "Goal ID unavailable"),
+                (not same(ritm.get("approval"), "Approved"), "Approval not verified"),
+            ] if condition
+        ],
     }
-    OUTPUT_FILE.parent.mkdir(parents=True, exist_ok=True)
-    temp_file = OUTPUT_FILE.with_suffix(".tmp")
-    temp_file.write_text(json.dumps(payload, indent=4, ensure_ascii=False),
-                         encoding="utf-8")
-    temp_file.replace(OUTPUT_FILE)
-    print("JSON saved:", OUTPUT_FILE)
+
+
+def save_json(filename, payload):
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    path = OUTPUT_DIR / filename
+    temp = path.with_suffix(".tmp")
+    temp.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+    temp.replace(path)
+    print("JSON saved:", path)
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Fetch QA Spotfire migration requests.")
-    parser.add_argument("--hours", type=int, default=24, help="Update lookback window")
+    parser = argparse.ArgumentParser(description="Retrieve QA migration candidates.")
+    parser.add_argument("--hours", type=int, default=24)
+    parser.add_argument("--tasks-only", action="store_true",
+                        help="Test sc_task independently; skip RITM enrichment.")
     args = parser.parse_args()
     if args.hours < 1:
         parser.error("--hours must be positive")
-
     client = None
     try:
         client = ServiceNowClient()
-        records = fetch_tickets(client, args.hours)
-        candidates = filter_open_requests(records)
-        save_json(candidates, len(records), args.hours)
-        print("\nTotal fetched:", len(records))
-        print("Matching open migration requests:", len(candidates))
+        query = build_query(args.hours)
+        print("STEP 1: Fetch Catalog Tasks (sc_task)")
+        tasks = fetch_records(client, "sc_task", query, TASK_FIELDS)
+        print("Catalog Tasks returned:", len(tasks))
+        candidates = open_tasks(tasks)
+        print("Matching Open Tasks:", len(candidates))
+
+        snapshot = {
+            "fetched_at_utc": datetime.now(timezone.utc).isoformat(),
+            "encoded_query": query,
+            "total_fetched": len(tasks),
+            "total_records": len(candidates),
+        }
+        if args.tasks_only:
+            snapshot["results"] = candidates
+            save_json("catalog_tasks.json", snapshot)
+            return 0
+
+        print("\nSTEP 2: Fetch parent RITMs (sc_req_item)")
+        ritms = get_ritm_details(client, candidates)
+        print("Parent RITMs returned:", len(ritms))
+        snapshot["results"] = [map_task(task, ritms) for task in candidates]
+        snapshot["total_ritms"] = len(ritms)
+        save_json("migration_tickets.json", snapshot)
+        print("Candidate snapshot only; no migration triggered.")
         return 0
-    except (ServiceNowError, ValueError, requests.RequestException, OSError) as error:
-        # Do not print credentials, tokens or raw HTTP error bodies.
+    except requests.exceptions.SSLError:
+        print("ERROR: TLS certificate validation failed. Use the approved corporate CA.")
+    except (ServiceNowError, ValueError, OSError, requests.RequestException) as error:
         print("ERROR:", str(error) if isinstance(error, ServiceNowError)
               else type(error).__name__)
-        return 1
     finally:
         if client is not None:
             client.close()
+    return 1
 
 
 if __name__ == "__main__":
