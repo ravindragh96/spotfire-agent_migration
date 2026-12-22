@@ -1,8 +1,8 @@
 """Fetch Spotfire migration tickets from ServiceNow and save them to JSON.
 
     python fetch_migration_tickets.py --task SCTASK00201581   # check one ticket, save nothing
-    python fetch_migration_tickets.py                         # last 24 hours, save to JSON
-    python fetch_migration_tickets.py --hours 72              # look further back
+    python fetch_migration_tickets.py                         # all migration tickets, save to JSON
+    python fetch_migration_tickets.py --hours 24              # only those updated in the last 24 hours
 
 .env needs: SN_CLIENT_ID, SN_CLIENT_SECRET, SN_FUNCTIONAL_SSO
 """
@@ -10,6 +10,7 @@ import argparse
 import json
 import os
 import re
+from collections import Counter
 from pathlib import Path
 
 import requests
@@ -37,11 +38,9 @@ ITEM_NAME = "Spotfire Migration Request"
 SHORT_DESCRIPTION = "Spotfire Migration - Non-Vault: Non-Prod to Prod"
 
 ENCODED_QUERY = (
-    "state=1"  # Open
-    f"^assignment_group.name={ASSIGNMENT_GROUP}"
+    f"assignment_group.name={ASSIGNMENT_GROUP}"
     f"^request_item.cat_item.name={ITEM_NAME}"
     f"^short_description={SHORT_DESCRIPTION}"
-    "^sys_updated_on>=javascript:gs.hoursAgoStart({hours})"
 )
 
 TASK_FIELDS = (
@@ -236,7 +235,6 @@ def get_ritm_details(token, ritm_numbers):
 def check_filters(task):
     """Check the conditions again, in case the API ignored a filter."""
     return {
-        "state is Open": val_str(task.get("state")).strip().lower() in ("open", "1"),
         "assignment group": same(val_str(task.get("assignment_group")), ASSIGNMENT_GROUP),
         "short description": same(val_str(task.get("short_description")), SHORT_DESCRIPTION),
     }
@@ -297,7 +295,10 @@ def get_records_for(token, tasks):
 
 def fetch_and_save(token, hours):
 
-    tasks = fetch_records(token, "sc_task", ENCODED_QUERY.format(hours=hours), TASK_FIELDS)
+    query = ENCODED_QUERY
+    if hours:
+        query += f"^sys_updated_on>=javascript:gs.hoursAgoStart({hours})"
+    tasks = fetch_records(token, "sc_task", query, TASK_FIELDS)
     results = get_records_for(token, tasks)
 
     for record, _, filters in results:
@@ -317,10 +318,12 @@ def fetch_and_save(token, hours):
 
     print(json.dumps([record for record, _, _ in results], indent=2, ensure_ascii=False))
     print("\nMatching tickets fetched:", len(results))
+    for state, count in Counter(record["State"] for record, _, _ in results).items():
+        print(f"  {state or '(no state)'}: {count}")
     print("Total tickets in file:", len(saved))
     print("Saved to:", OUTPUT_FILE)
     if not results:
-        print("No open tickets were updated in this period. Try a larger --hours value.")
+        print("No tickets matched the filters.")
     if not FOLDER_PATH_FIELD:
         print("NOTE: Folder_Path is empty because FOLDER_PATH_FIELD is not set. "
               "Run with --task to find it.")
@@ -365,12 +368,12 @@ if __name__ == "__main__":
 
     parser = argparse.ArgumentParser(description="Fetch Spotfire migration tickets.")
     parser.add_argument("--task", help="check one ticket without saving anything")
-    parser.add_argument("--hours", type=int, default=24, help="how far back to look")
+    parser.add_argument("--hours", type=int, help="only tickets updated in the last N hours")
     args = parser.parse_args()
 
     try:
 
-        if args.hours < 1:
+        if args.hours is not None and args.hours < 1:
             raise RuntimeError("--hours must be at least 1")
         if not (CLIENT_ID and CLIENT_SECRET and FUNCTIONAL_SSO):
             raise RuntimeError(
@@ -394,7 +397,6 @@ if __name__ == "__main__":
 
         print("\nExecution failed:", e)
         raise SystemExit(1)
-
 
 ############################################========================================================################################################
 
