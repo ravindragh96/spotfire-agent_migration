@@ -1,3 +1,72 @@
+
+import requests
+
+from servicenow_connector import ServiceNowClient
+
+client = ServiceNowClient()
+
+try:
+
+    token = client.get_token()
+
+    print("\nQA Endpoint:", client.query_url)
+
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/json"
+    }
+
+    tables = [
+        "incident",
+        "sc_req_item",
+        "sc_task"
+    ]
+
+    for table in tables:
+
+        print("\n" + "=" * 50)
+        print("Testing Table:", table)
+
+        params = {
+            "sso": client.functional_sso,
+            "table": table,
+            "view_type": "display",
+            "limit": 1,
+            "fields": "number"
+        }
+
+        response = requests.get(
+            client.query_url,
+            headers=headers,
+            params=params,
+            timeout=120,
+            allow_redirects=False
+        )
+
+        print("Status Code:", response.status_code)
+
+        if response.status_code == 200:
+
+            print("Table Access: SUCCESS")
+
+        elif response.status_code == 403:
+
+            print("Table Access: FORBIDDEN")
+
+        else:
+
+            print("Request unsuccessful")
+
+        # Inspect locally; mask sensitive data before sharing.
+        print("Response Body:", response.text[:1000])
+
+finally:
+
+    client.close()
+
+
+
+
 """Read-only QA Spotfire migration candidate retrieval.
 
 Use the existing servicenow_connector.py and authorized .env credentials.
