@@ -12,6 +12,7 @@ import os
 import re
 from collections import Counter
 from pathlib import Path
+from urllib.parse import unquote
 
 import requests
 from dotenv import load_dotenv
@@ -51,16 +52,9 @@ TASK_FIELDS = (
     "assignment_group,assigned_to,opened_by,requested_for,opened_at,sys_updated_on,sys_id"
 )
 
-# Form fields to save: output name -> name or on-screen label on the form.
-# Capitals, spaces and underscores do not matter.
-FORM_FIELDS = {
-    "Include_Spotfire_Objects": "Include Spotfire Objects",
-    "Library_Path_Of_DXP_Dashboard": "Library Path Of DXP Dashboard",
-}
-
-# Name or label of the form field holding the real folder path (text like
-# /Folder/Report). Run with --task to find it. Saved as "Folder_Path".
-FOLDER_PATH_FIELD = ""
+# The form field "Library Path of dxp/dashboard" is found automatically. If the
+# script picks nothing, put the field's name from the --task output here.
+DXP_PATH_FIELD = ""
 
 OUTPUT_FILE = Path(__file__).with_name("spotfire_migration_tickets.json")
 PAGE_SIZE = 100
@@ -207,17 +201,51 @@ def parse_variables(raw, name=""):
     return [{"name": name, "label": "", "value": val_str(raw)}]
 
 
-def form_value(fields, wanted):
-    """Value of the field whose name or label matches; joined if there are several."""
-    if not wanted:
-        return ""
-    values = []
+def keys_of(field):
+    return simplify(field["name"]), simplify(field["label"])
+
+
+def has_path(text):
+    return bool(re.search(r"(?m)^\s*/\S", text or ""))
+
+
+def find_include_objects(fields):
+    """The question "Does this migration include Spotfire Objects?"."""
     for f in fields:
-        name = re.sub(r"^variables\.", "", f["name"])
-        if simplify(wanted) in (simplify(name), simplify(f["label"])):
-            if f["value"] and f["value"] not in values:
-                values.append(f["value"])
-    return "; ".join(values)
+        if f["value"] and any("includespotfireobjects" in k for k in keys_of(f)):
+            return f["value"]
+    return ""
+
+
+def find_dxp_text(fields):
+    """Text typed in "Library Path of dxp/dashboard". Ticked boxes hold "true",
+    not a path, so only fields containing a path are considered."""
+    if DXP_PATH_FIELD:
+        matches = [f for f in fields if simplify(DXP_PATH_FIELD) in keys_of(f)]
+    else:
+        matches = [f for f in fields
+                   if any("dxp" in k or "dashboard" in k for k in keys_of(f))]
+    matches = [f for f in matches if has_path(f["value"])]
+    exact = [f for f in matches if "librarypathofdxpdashboard" in keys_of(f)]
+    values = {f["value"] for f in (exact or matches)}
+    if len(values) > 1:
+        print("WARNING: more than one dxp path field was found, so none was used:",
+              ", ".join(f["name"] for f in matches))
+        return ""
+    return values.pop() if values else ""
+
+
+def split_dxp_text(text):
+    """Split the typed text into folder paths and report names."""
+    paths, reports = [], []
+    for line in text.splitlines():
+        line = line.strip()
+        report = re.match(r"(?i)report\s*names?\s*[:=-]\s*(.+)", line)
+        if report:
+            reports.append(report.group(1).strip())
+        elif line.startswith("/"):
+            paths.append(unquote(line))  # %20 becomes a space
+    return paths, reports
 
 
 def get_ritm_details(token, ritm_numbers):
@@ -251,6 +279,8 @@ def check_filters(task):
 def build_record(task, detail):
     """One ticket in the agreed output format."""
     fields = detail["fields"]
+    dxp_text = find_dxp_text(fields)
+    paths, reports = split_dxp_text(dxp_text)
     record = {
         "Ticket_Number": val_str(task.get("number")),
         "Parent_RITM_Number": val_str(task.get("request_item")),
@@ -258,9 +288,10 @@ def build_record(task, detail):
         "Catalog_Item": detail["item"],
         "Short_Description": val_str(task.get("short_description")),
     }
-    for output_name, form_name in FORM_FIELDS.items():
-        record[output_name] = form_value(fields, form_name)
-    record["Folder_Path"] = form_value(fields, FOLDER_PATH_FIELD)
+    record["Include_Spotfire_Objects"] = find_include_objects(fields)
+    record["Library_Path_Of_DXP_Dashboard"] = dxp_text
+    record["Folder_Paths"] = paths
+    record["Report_Names"] = reports
     record.update({
         "State": val_str(task.get("state")),
         "Assignment_Group": val_str(task.get("assignment_group")),
@@ -281,6 +312,27 @@ def save(records):
     temp.replace(OUTPUT_FILE)
 
 
+def add_missing_form_fields(token, number, ritm, fields):
+    """If the request item did not include the dxp path, look in the two other
+    places ServiceNow can return form fields from."""
+    if find_dxp_text(fields):
+        return fields
+    prefix = "sc_item_option.item_option_new"
+    names = (f"{prefix}.name", f"{prefix}.question_text", "sc_item_option.value")
+    try:
+        for rec in fetch_records(token, "sc_task", f"number={number}"):
+            fields = fields + parse_variables(rec.get("variables") or rec)
+        if not find_dxp_text(fields):
+            rows = fetch_records(token, "sc_item_option_mtom",
+                                 f"request_item.number={ritm}", ",".join(names))
+            fields = fields + [{"name": val_str(row.get(names[0])),
+                                "label": val_str(row.get(names[1])),
+                                "value": val_str(row.get(names[2]))} for row in rows]
+    except RuntimeError as error:
+        print(f"WARNING: could not look further for the form fields of {number}: {error}")
+    return fields
+
+
 def get_records_for(token, tasks):
     """Return (record, form fields, filter results) for each task."""
     details = get_ritm_details(token, [val_str(t.get("request_item")) for t in tasks])
@@ -291,6 +343,8 @@ def get_records_for(token, tasks):
             raise RuntimeError(f"Request item '{ritm}' of {val_str(task.get('number'))} "
                                "could not be read. Nothing was saved.")
         detail = details[ritm]
+        detail["fields"] = add_missing_form_fields(
+            token, val_str(task.get("number")), ritm, detail["fields"])
         filters = {**check_filters(task), "item": same(detail["item"], ITEM_NAME)}
         output.append((build_record(task, detail), detail["fields"], filters))
     return output
@@ -339,9 +393,9 @@ def fetch_and_save(token, hours):
     print("Saved to:", OUTPUT_FILE)
     if not results:
         print("No tickets matched the filters.")
-    if not FOLDER_PATH_FIELD:
-        print("NOTE: Folder_Path is empty because FOLDER_PATH_FIELD is not set. "
-              "Run with --task to find it.")
+    missing = [record["Ticket_Number"] for record, _, _ in results if not record["Folder_Paths"]]
+    if missing:
+        print("No dxp path found for:", ", ".join(missing))
 
 
 def check_one_task(token, number):
@@ -364,8 +418,8 @@ def check_one_task(token, number):
     for f in filled:
         print(f"  {f['name']} | {f['label']} | {f['value']}")
 
-    print("\nFields that look like a folder path:")
-    possible = [f for f in filled if re.search(r"(^|\s)/\w", f["value"])]
+    print("\nFields that contain a path:")
+    possible = [f for f in filled if has_path(f["value"])]
     for f in possible:
         print(f"  {f['name']} | {f['label']} | {f['value']}")
     if not possible:
