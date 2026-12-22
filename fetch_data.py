@@ -1,3 +1,33 @@
+            "state": (row.get("state"), OPEN_STATE),
+            "assignment_group": (
+                row.get("assignment_group.name") or row.get("assignment_group"),
+                ASSIGNMENT_GROUP,
+            ),
+            "cat_item": (
+                row.get("cat_item.name") or row.get("cat_item"),
+                CATALOG_ITEM,
+            ),
+            "short_description": (row.get("short_description"), SHORT_DESCRIPTION),
+        }
+
+        missing = [name for name, (value, _) in checks.items()
+                   if not display_value(value)]
+        if missing:
+            raise ServiceNowError(
+                f"{display_value(row.get('number'))}: missing readable field(s): "
+                + ", ".join(missing)
+            )
+
+        if all(same(value, expected) for value, expected in checks.values()):
+            candidates.append(row)
+        else:
+            print("Skipping nonmatching request:", display_value(row.get("number")))
+
+    return candidates
+
+
+def save_json(records, fetched_count, hours):
+    """Atomically replace a read-only candidate snapshot after successful retrieval."""
     payload = {
         "table": TABLE,
         "fetched_at_utc": datetime.now(timezone.utc).isoformat(),
@@ -24,22 +54,3 @@ def main():
 
     client = None
     try:
-        client = ServiceNowClient()
-        records = fetch_tickets(client, args.hours)
-        candidates = filter_open_requests(records)
-        save_json(candidates, len(records), args.hours)
-        print("\nTotal fetched:", len(records))
-        print("Matching open migration requests:", len(candidates))
-        return 0
-    except (ServiceNowError, ValueError, requests.RequestException, OSError) as error:
-        # Do not print credentials, tokens or raw HTTP error bodies.
-        print("ERROR:", str(error) if isinstance(error, ServiceNowError)
-              else type(error).__name__)
-        return 1
-    finally:
-        if client is not None:
-            client.close()
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())
