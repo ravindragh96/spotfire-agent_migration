@@ -1,4 +1,284 @@
 
+import argparse
+import json
+from pathlib import Path
+
+from servicenow_client import ServiceNowClient
+
+
+# ==================================================
+# 1. CONFIGURATION
+# ==================================================
+
+TABLE_NAME = "sc_task"
+
+PAGE_SIZE = 100
+MAX_PAGES = 100
+
+OUTPUT_DIR = Path(__file__).resolve().parent / "output"
+
+ASSIGNMENT_GROUP = "@Aerospace spotfire ops"
+
+ITEM_NAME = "Spotfire Migration Request"
+
+SHORT_DESCRIPTION = (
+    "Spotfire Migration - Non-Vault: Non-Prod to Prod"
+)
+
+
+# ==================================================
+# 2. BUILD ENCODED QUERY
+# ==================================================
+
+def build_query(hours=24):
+
+    return (
+        f"assignment_group.name={ASSIGNMENT_GROUP}"
+        f"^request_item.cat_item.name={ITEM_NAME}"
+        f"^short_description={SHORT_DESCRIPTION}"
+        f"^sys_updated_on>=javascript:gs.hoursAgoStart({hours})"
+    )
+
+
+# ==================================================
+# 3. FETCH RECORDS
+# ==================================================
+
+def fetch_records(client, query):
+
+    records = []
+    offset = 0
+
+    for _ in range(MAX_PAGES):
+
+        session = client.get_session()
+
+        params = {
+            "sso": client.functional_sso,
+            "table": TABLE_NAME,
+            "encoded_query": query,
+            "offset": offset,
+            "limit": PAGE_SIZE,
+            "view_type": "display"
+        }
+
+        print("\nFetching ServiceNow records...")
+        print("Table:", TABLE_NAME)
+        print("Offset:", offset)
+        print("Query:", query)
+
+        response = session.get(
+            client.query_url,
+            params=params,
+            timeout=60,
+            allow_redirects=False
+        )
+
+        print("GET API Status:", response.status_code)
+
+        if response.status_code != 200:
+
+            print(
+                "Allowed Methods:",
+                response.headers.get("Allow")
+            )
+
+            raise RuntimeError(
+                f"GET request failed: {response.status_code}"
+            )
+
+        data = response.json()
+
+        page = data.get("results")
+
+        if not isinstance(page, list):
+            raise RuntimeError(
+                "Expected results list in API response"
+            )
+
+        records.extend(page)
+
+        pagination = data.get("pagination") or {}
+        next_offset = pagination.get("next_offset")
+
+        if next_offset is None:
+
+            if not pagination and len(page) >= PAGE_SIZE:
+                raise RuntimeError(
+                    "Pagination metadata missing"
+                )
+
+            return records
+
+        next_offset = int(next_offset)
+
+        if next_offset <= offset:
+            raise RuntimeError(
+                "Invalid pagination offset"
+            )
+
+        offset = next_offset
+
+    raise RuntimeError("Maximum page limit reached")
+
+
+# ==================================================
+# 4. VALIDATE RETURNED RECORDS
+# ==================================================
+
+def validate_records(records):
+
+    eligible = []
+
+    for record in records:
+
+        number = record.get("number")
+
+        state = str(
+            record.get("state", "")
+        ).strip().lower()
+
+        group = str(
+            record.get("assignment_group", "")
+        ).strip()
+
+        description = str(
+            record.get("short_description", "")
+        ).strip()
+
+        if (
+            state == "open"
+            and group.casefold() == ASSIGNMENT_GROUP.casefold()
+            and description == SHORT_DESCRIPTION
+        ):
+            eligible.append(record)
+
+        else:
+            print(f"Skipping ticket: {number}")
+
+    return eligible
+
+
+# ==================================================
+# 5. SAVE JSON OUTPUT
+# ==================================================
+
+def save_json(records, filename):
+
+    OUTPUT_DIR.mkdir(
+        parents=True,
+        exist_ok=True
+    )
+
+    file_path = OUTPUT_DIR / filename
+
+    temp_path = file_path.with_suffix(".tmp")
+
+    with open(temp_path, "w", encoding="utf-8") as file:
+
+        json.dump(
+            records,
+            file,
+            indent=4,
+            ensure_ascii=False
+        )
+
+    temp_path.replace(file_path)
+
+    print("\nJSON saved successfully")
+    print("File:", file_path)
+    print("Total records:", len(records))
+
+
+# ==================================================
+# 6. MAIN EXECUTION
+# ==================================================
+
+def main():
+
+    parser = argparse.ArgumentParser()
+
+    parser.add_argument("--task")
+
+    parser.add_argument(
+        "--hours",
+        type=int,
+        default=24
+    )
+
+    args = parser.parse_args()
+
+    if args.hours < 1:
+        parser.error("--hours must be positive")
+
+    client = ServiceNowClient()
+
+    try:
+
+        if args.task:
+
+            import re
+
+            number = args.task.strip().upper()
+
+            if not re.fullmatch(r"SCTASK\d+", number):
+                raise RuntimeError("Invalid task number")
+
+            query = f"number={number}"
+
+            records = fetch_records(client, query)
+
+            if (
+                len(records) != 1
+                or records[0].get("number") != number
+            ):
+                raise RuntimeError(
+                    "Reference ticket not found"
+                )
+
+            save_json(
+                records,
+                "reference_ticket.json"
+            )
+
+        else:
+
+            query = build_query(args.hours)
+
+            records = fetch_records(client, query)
+
+            save_json(
+                records,
+                "raw_tickets.json"
+            )
+
+            eligible = validate_records(records)
+
+            save_json(
+                eligible,
+                "migration_candidates.json"
+            )
+
+            print("\nEXECUTION SUMMARY")
+            print("=" * 40)
+            print("Fetched:", len(records))
+            print("Candidates:", len(eligible))
+
+    finally:
+
+        client.close()
+
+
+if __name__ == "__main__":
+    main()
+
+
+
+
+
+
+
+
 """
 Phase 1: Spotfire Migration Ticket Retrieval
 
