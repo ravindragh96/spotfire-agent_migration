@@ -1,18 +1,28 @@
-"""Phase 1: fetch Spotfire migration tickets from ServiceNow and store folder paths.
 
-Setup
-    pip install requests python-dotenv
-    Keep servicenow_client.py and the .env file in this folder.
-
-Usage
-    python fetch_migration_tickets.py --task SCTASK00201581   # check one ticket, save nothing
-    python fetch_migration_tickets.py                         # fetch the last 24 hours and save
-    python fetch_migration_tickets.py --hours 72              # catch up after downtime
 """
+Phase 1: Spotfire Migration Ticket Retrieval
+
+Responsibilities:
+    1. Connect through ServiceNowClient
+    2. Retrieve Catalog Tasks
+    3. Apply business filters
+    4. Extract folder paths
+    5. Save eligible tickets in JSON
+
+Usage:
+    python fetch_migration_tickets.py --task SCTASK00201581
+
+    python fetch_migration_tickets.py
+
+    python fetch_migration_tickets.py --hours 72
+"""
+
+import os
 import argparse
 import json
 import re
 import sys
+
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -20,178 +30,774 @@ import requests
 
 from servicenow_client import ServiceNowClient
 
-# ---------------------------------------------------------------- settings
+
+# ==========================================================
+# 1. BUSINESS CONFIGURATION
+# ==========================================================
+
+TABLE_NAME = "sc_task"
+
 ASSIGNMENT_GROUP = "@Aerospace spotfire ops"
+
 ITEM_NAME = "Spotfire Migration Request"
-STATE_OPEN = "1"  # ServiceNow's standard value for "Open" on catalog tasks
+
 SHORT_DESCRIPTIONS = [
-    "Spotfire Migration - Non-Vault: Non-Prod to Prod",
+    "Spotfire Migration - Non-Vault: Non-Prod to Prod"
 ]
 
-# Internal name(s) or on-screen label(s) of the form field(s) holding the folder
-# path. Run with --task to list every field on a ticket, then fill this in.
-FOLDER_PATH_FIELDS = []
+# Populate after inspecting the reference ticket.
+STATE_OPEN = os.getenv("SN_OPEN_STATE", "").strip()
 
-OUTPUT_FILE = Path(__file__).with_name("migration_tickets.json")
-# -------------------------------------------------------------------------
+APPROVED_STATE = os.getenv(
+    "SN_APPROVED_STATE", ""
+).strip()
 
-TASK_FIELDS = [
-    "sys_id", "number", "state", "short_description", "sys_created_on",
-    "assignment_group.name", "request.number", "request_item",
-    "request_item.number", "request_item.cat_item.name",
-    "request_item.approval", "opened_by.name",
+ARRIVAL_FIELD = os.getenv(
+    "SN_ARRIVAL_FIELD", ""
+).strip()
+
+FOLDER_PATH_FIELDS = [
+    name.strip()
+    for name in os.getenv(
+        "SN_FOLDER_PATH_FIELDS", ""
+    ).split(",")
+    if name.strip()
 ]
+
+PAGE_SIZE = 100
+MAX_PAGES = 100
+TIMEOUT_SECONDS = 60
+
+OUTPUT_DIR = Path(__file__).resolve().parent / "output"
+
+OUTPUT_FILE = OUTPUT_DIR / "migration_tickets.json"
+
+
+# ==========================================================
+# 2. HELPER FUNCTIONS
+# ==========================================================
+
+def raw_value(value):
+
+    if isinstance(value, dict):
+        return value.get("sys_id", "")
+
+    return value
+
+
+def display_value(value):
+
+    if isinstance(value, dict):
+        return value.get("display_value", "")
+
+    return value
 
 
 def same(a, b):
-    return (a or "").strip().lower() == (b or "").strip().lower()
+
+    return (
+        str(a or "").strip().casefold()
+        ==
+        str(b or "").strip().casefold()
+    )
 
 
-def created_at(task):
-    """The Table API returns raw date values in UTC."""
-    return datetime.strptime(task["sys_created_on"], "%Y-%m-%d %H:%M:%S").replace(
-        tzinfo=timezone.utc)
+def parse_datetime(value):
+
+    value = raw_value(value)
+
+    if not value:
+        raise RuntimeError(
+            "Assignment arrival timestamp is missing"
+        )
+
+    parsed = datetime.fromisoformat(
+        str(value).replace("Z", "+00:00")
+    )
+
+    # Assumes timezone-naive raw API timestamps are UTC.
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+
+    return parsed.astimezone(timezone.utc)
 
 
-def check_filters(task):
-    """ServiceNow can silently ignore a bad filter and return extra tickets,
-    so every condition is checked again here."""
+# ==========================================================
+# 3. GENERIC SERVICENOW CUSTOM GET API
+# ==========================================================
+
+def get_records(
+    client,
+    table,
+    query,
+    fields=None,
+    page_size=PAGE_SIZE,
+    view_type="both"
+):
+
+    rows = []
+    offset = 0
+    seen_ids = set()
+
+    for page_number in range(MAX_PAGES):
+
+        session = client.get_session()
+
+        params = {
+            "sso": client.functional_sso,
+            "table": table,
+            "encoded_query": query,
+            "offset": offset,
+            "limit": page_size,
+            "view_type": view_type
+        }
+
+        if fields:
+            params["fields"] = ",".join(fields)
+
+        print(f"\nFetching table: {table}")
+        print(f"Page: {page_number + 1}")
+        print(f"Offset: {offset}")
+
+        response = session.get(
+            client.query_url,
+            params=params,
+            timeout=TIMEOUT_SECONDS,
+            allow_redirects=False
+        )
+
+        print("GET API Status:", response.status_code)
+
+        # Refresh rejected token once.
+        if response.status_code == 401:
+
+            client.token = None
+
+            session = client.get_session()
+
+            response = session.get(
+                client.query_url,
+                params=params,
+                timeout=TIMEOUT_SECONDS,
+                allow_redirects=False
+            )
+
+            print(
+                "Retry API Status:",
+                response.status_code
+            )
+
+        if response.status_code != 200:
+
+            print(
+                "Allowed Methods:",
+                response.headers.get("Allow")
+            )
+
+            print(
+                "Content Type:",
+                response.headers.get("Content-Type")
+            )
+
+            raise RuntimeError(
+                f"GET request failed: "
+                f"HTTP {response.status_code}"
+            )
+
+        body = response.json()
+
+        if not isinstance(body, dict):
+            raise RuntimeError(
+                "Unexpected API response format"
+            )
+
+        records = body.get("results")
+
+        if not isinstance(records, list):
+            raise RuntimeError(
+                "Expected 'results' list in API response"
+            )
+
+        for record in records:
+
+            record_id = raw_value(
+                record.get("sys_id")
+            )
+
+            if record_id:
+
+                if record_id in seen_ids:
+                    raise RuntimeError(
+                        "Duplicate record detected "
+                        "during pagination"
+                    )
+
+                seen_ids.add(record_id)
+
+            rows.append(record)
+
+        print("Records on page:", len(records))
+
+        pagination = body.get("pagination")
+
+        if pagination is None:
+
+            if len(records) < page_size:
+                return rows
+
+            raise RuntimeError(
+                "Pagination metadata missing "
+                "from a full page"
+            )
+
+        next_offset = pagination.get("next_offset")
+
+        if next_offset is None:
+            return rows
+
+        next_offset = int(next_offset)
+
+        if next_offset <= offset:
+            raise RuntimeError(
+                "Invalid pagination offset"
+            )
+
+        offset = next_offset
+
+    raise RuntimeError(
+        "Maximum pagination limit reached"
+    )
+
+
+# ==========================================================
+# 4. BUILD BUSINESS FILTERS
+# ==========================================================
+
+def validate_configuration():
+
+    missing = []
+
+    if not STATE_OPEN:
+        missing.append("SN_OPEN_STATE")
+
+    if not APPROVED_STATE:
+        missing.append("SN_APPROVED_STATE")
+
+    if not ARRIVAL_FIELD:
+        missing.append("SN_ARRIVAL_FIELD")
+
+    if not FOLDER_PATH_FIELDS:
+        missing.append("SN_FOLDER_PATH_FIELDS")
+
+    if missing:
+        raise RuntimeError(
+            "Missing verified configuration: "
+            + ", ".join(missing)
+        )
+
+    if not re.fullmatch(
+        r"[a-zA-Z_][a-zA-Z0-9_]*",
+        ARRIVAL_FIELD
+    ):
+        raise RuntimeError(
+            "Invalid assignment arrival field name"
+        )
+
+
+def build_query(cutoff):
+
+    cutoff_string = cutoff.strftime(
+        "%Y-%m-%d %H:%M:%S"
+    )
+
+    conditions = [
+
+        f"state={STATE_OPEN}",
+
+        f"assignment_group.name={ASSIGNMENT_GROUP}",
+
+        f"request_item.cat_item.name={ITEM_NAME}",
+
+        "short_descriptionIN"
+        + ",".join(SHORT_DESCRIPTIONS),
+
+        f"request_item.approval={APPROVED_STATE}",
+
+        f"{ARRIVAL_FIELD}>={cutoff_string}"
+    ]
+
+    return "^".join(conditions)
+
+
+# ==========================================================
+# 5. VALIDATE RETURNED RECORDS
+# ==========================================================
+
+def check_filters(task, cutoff):
+
     return {
-        "state is Open": task.get("state") == STATE_OPEN,
-        "assignment group": same(task.get("assignment_group.name"), ASSIGNMENT_GROUP),
-        "item": same(task.get("request_item.cat_item.name"), ITEM_NAME),
-        "short description": any(same(task.get("short_description"), s)
-                                 for s in SHORT_DESCRIPTIONS),
+
+        "State is Open": same(
+            raw_value(task.get("state")),
+            STATE_OPEN
+        ),
+
+        "Assignment group": same(
+            display_value(
+                task.get("assignment_group.name")
+                or task.get("assignment_group")
+            ),
+            ASSIGNMENT_GROUP
+        ),
+
+        "Catalog item": same(
+            display_value(
+                task.get("request_item.cat_item.name")
+            ),
+            ITEM_NAME
+        ),
+
+        "Migration description": any(
+            same(
+                display_value(
+                    task.get("short_description")
+                ),
+                description
+            )
+            for description in SHORT_DESCRIPTIONS
+        ),
+
+        "Request approved": same(
+            raw_value(
+                task.get("request_item.approval")
+            ),
+            APPROVED_STATE
+        ),
+
+        "Assignment arrival window": (
+            cutoff
+            <= parse_datetime(task.get(ARRIVAL_FIELD))
+            <= datetime.now(timezone.utc)
+        )
     }
 
 
+# ==========================================================
+# 6. FETCH ELIGIBLE MIGRATION TICKETS
+# ==========================================================
+
 def fetch_tasks(client, hours):
-    query = "^".join([
-        f"state={STATE_OPEN}",
-        f"assignment_group.name={ASSIGNMENT_GROUP}",
-        f"request_item.cat_item.name={ITEM_NAME}",
-        f"short_descriptionIN{','.join(SHORT_DESCRIPTIONS)}",
-        f"sys_created_on>=javascript:gs.hoursAgoStart({hours})",
-    ])
-    tasks = client.get_records("sc_task", query, TASK_FIELDS)
+
+    cutoff = (
+        datetime.now(timezone.utc)
+        - timedelta(hours=hours)
+    )
+
+    query = build_query(cutoff)
+
+    print("\nApplying migration filters...")
+    print("Lookback hours:", hours)
+    print("Encoded Query:", query)
+
+    tasks = get_records(
+        client=client,
+        table=TABLE_NAME,
+        query=query,
+        view_type="both"
+    )
+
     for task in tasks:
-        failed = [name for name, ok in check_filters(task).items() if not ok]
+
+        checks = check_filters(task, cutoff)
+
+        failed = [
+            name
+            for name, passed in checks.items()
+            if not passed
+        ]
+
         if failed:
-            raise RuntimeError(f"{task.get('number')} came back but does not match: "
-                               f"{', '.join(failed)}. Nothing was saved. The login may "
-                               "not be able to read those fields.")
-    # hoursAgoStart rounds down to the hour, so trim to the exact window.
-    cutoff = datetime.now(timezone.utc) - timedelta(hours=hours)
-    return [t for t in tasks if created_at(t) >= cutoff]
+
+            raise RuntimeError(
+                f"Ticket {task.get('number')} "
+                f"failed validation: "
+                f"{', '.join(failed)}. "
+                "Nothing from this run was saved."
+            )
+
+    print("\nEligible tickets:", len(tasks))
+
+    return tasks
 
 
-def fetch_form_fields(client, ritm_sys_id):
-    """Return the request's form fields as a list of name, label and value."""
-    if not ritm_sys_id:
-        raise RuntimeError("Ticket has no readable request item.")
-    prefix = "sc_item_option.item_option_new"
-    single = client.get_records("sc_item_option_mtom", f"request_item={ritm_sys_id}",
-        [f"{prefix}.name", f"{prefix}.question_text", "sc_item_option.value"])
-    fields = [{"name": r.get(f"{prefix}.name", ""),
-               "label": r.get(f"{prefix}.question_text", ""),
-               "value": r.get("sc_item_option.value", "")} for r in single]
-    # Fields laid out as a table on the form are stored separately.
-    try:
-        grid = client.get_records("sc_multi_row_question_answer", f"parent_id={ritm_sys_id}",
-            ["item_option_new.name", "item_option_new.question_text", "value"])
-    except RuntimeError as error:
-        print(f"WARNING: could not read table-style form fields: {error}", file=sys.stderr)
-        grid = []
-    fields += [{"name": r.get("item_option_new.name", ""),
-                "label": r.get("item_option_new.question_text", ""),
-                "value": r.get("value", "")} for r in grid]
-    return fields
+# ==========================================================
+# 7. EXTRACT CATALOG VARIABLES
+# ==========================================================
+
+def fetch_form_fields(task):
+
+    variables = task.get("variables")
+
+    if not isinstance(variables, dict):
+
+        raise RuntimeError(
+            f"Catalog variables unavailable for "
+            f"{task.get('number')}"
+        )
+
+    return variables
 
 
-def find_folder_paths(fields):
+# ==========================================================
+# 8. EXTRACT FOLDER PATHS
+# ==========================================================
+
+def find_folder_paths(variables):
+
     paths = []
-    for field in fields:
-        if any(same(field["name"], f) or same(field["label"], f) for f in FOLDER_PATH_FIELDS):
-            for path in re.split(r"[\r\n;]+", field["value"] or ""):
-                if path.strip() and path.strip() not in paths:
-                    paths.append(path.strip())
+
+    for name, value in variables.items():
+
+        matched = any(
+            same(name, field)
+            for field in FOLDER_PATH_FIELDS
+        )
+
+        if not matched:
+            continue
+
+        value = display_value(value)
+
+        if isinstance(value, list):
+            values = value
+
+        elif isinstance(value, str):
+            values = re.split(r"[\r\n;]+", value)
+
+        else:
+            continue
+
+        for path in values:
+
+            if not isinstance(path, str):
+                continue
+
+            path = path.strip()
+
+            if path and path not in paths:
+                paths.append(path)
+
     return paths
 
 
-def save(records):
-    """Write to a temporary file first so a crash cannot corrupt the store."""
-    temp = OUTPUT_FILE.with_suffix(".tmp")
-    temp.write_text(json.dumps(records, indent=2, ensure_ascii=False), encoding="utf-8")
-    temp.replace(OUTPUT_FILE)
+# ==========================================================
+# 9. SAVE RESULTS IN JSON
+# ==========================================================
+
+def save(records, output_file=OUTPUT_FILE):
+
+    OUTPUT_DIR.mkdir(
+        parents=True,
+        exist_ok=True
+    )
+
+    temp_file = output_file.with_suffix(".tmp")
+
+    temp_file.write_text(
+        json.dumps(
+            records,
+            indent=4,
+            ensure_ascii=False
+        ),
+        encoding="utf-8"
+    )
+
+    temp_file.replace(output_file)
+
+    print("\nJSON saved successfully")
+    print("File:", output_file)
 
 
-def inspect_task(client, number):
+# ==========================================================
+# 10. INSPECT ONE REFERENCE TICKET
+# ==========================================================
+
+def inspect_task(client, number, save_reference=False):
+
     if not re.fullmatch(r"SCTASK\d+", number):
-        raise RuntimeError("Task number should look like SCTASK00201581.")
-    tasks = client.get_records("sc_task", f"number={number}", TASK_FIELDS)
-    if len(tasks) != 1 or tasks[0].get("number") != number:
-        raise RuntimeError(f"{number} was not found, or this login cannot see it.")
-    task = tasks[0]
-    print(f"{number}  created {task['sys_created_on']} UTC\n\nFilters:")
-    for name, ok in check_filters(task).items():
-        print(f"  {'PASS' if ok else 'FAIL'}  {name}")
-    print("\nForm fields (name | label | value):")
-    fields = fetch_form_fields(client, task.get("request_item"))
-    for f in fields:
-        if f["value"]:
-            print(f"  {f['name']} | {f['label']} | {f['value']}")
-    print(f"\nFolder paths found: {find_folder_paths(fields) or 'none'}")
+        raise RuntimeError(
+            "Invalid Catalog Task number"
+        )
 
+    tasks = get_records(
+        client=client,
+        table=TABLE_NAME,
+        query=f"number={number}",
+        page_size=1,
+        view_type="both"
+    )
+
+    if (
+        len(tasks) != 1
+        or not same(tasks[0].get("number"), number)
+    ):
+        raise RuntimeError(
+            f"Reference ticket {number} not found "
+            "or unexpected records returned"
+        )
+
+    task = tasks[0]
+
+    print("\nREFERENCE TICKET")
+    print("=" * 50)
+
+    print("Number:", task.get("number"))
+
+    print("State:", task.get("state"))
+
+    print(
+        "Assignment Group:",
+        task.get("assignment_group")
+    )
+
+    print(
+        "Short Description:",
+        task.get("short_description")
+    )
+
+    print(
+        "Request Item:",
+        task.get("request_item")
+    )
+
+    print(
+        "Catalog Item:",
+        task.get("request_item.cat_item.name")
+    )
+
+    print(
+        "Approval:",
+        task.get("request_item.approval")
+    )
+
+    print("\nAVAILABLE RECORD FIELDS")
+    print("=" * 50)
+
+    for key in task.keys():
+        print(key)
+
+    variables = task.get("variables")
+
+    print("\nAVAILABLE CATALOG VARIABLES")
+    print("=" * 50)
+
+    if isinstance(variables, dict):
+
+        for name in variables:
+            print(name)
+
+        print(
+            "\nConfigured folder paths:",
+            find_folder_paths(variables)
+        )
+
+    else:
+        print("Nested variables object not available")
+
+    if save_reference:
+
+        save(
+            task,
+            OUTPUT_DIR / "reference_ticket.json"
+        )
+
+
+# ==========================================================
+# 11. PROCESS AND STORE MIGRATION TICKETS
+# ==========================================================
 
 def run(client, hours):
-    if not FOLDER_PATH_FIELDS:
-        raise RuntimeError("FOLDER_PATH_FIELDS is empty. Run with --task <number> to see "
-                           "the field names, then fill it in at the top of this script.")
-    records = json.loads(OUTPUT_FILE.read_text(encoding="utf-8")) if OUTPUT_FILE.exists() else {}
-    tasks = fetch_tasks(client, hours)
-    added = 0
-    for task in tasks:
-        number = task["number"]
-        # Leave tickets that phase 2 may already be working on; retry missing paths.
-        if number in records and records[number]["status"] != "path_missing":
-            continue
-        fields = fetch_form_fields(client, task.get("request_item"))
-        paths = find_folder_paths(fields)
-        records[number] = {
-            "status": "pending" if paths else "path_missing",
-            "folder_paths": paths,
-            "migration": task["short_description"],
-            "request_item": task.get("request_item.number"),
-            "request": task.get("request.number"),
-            "approval": task.get("request_item.approval"),
-            "opened_by": task.get("opened_by.name"),
-            "created_utc": task["sys_created_on"],
-            "task_sys_id": task["sys_id"],
-            "form_fields": fields,
-        }
-        save(records)
-        added += 1
-        print(f"{number}: {', '.join(paths) or 'NO FOLDER PATH FOUND'}")
-    print(f"{len(tasks)} matching ticket(s), {added} saved to {OUTPUT_FILE.name}")
 
+    validate_configuration()
+
+    if OUTPUT_FILE.exists():
+
+        records = json.loads(
+            OUTPUT_FILE.read_text(encoding="utf-8")
+        )
+
+        if not isinstance(records, dict):
+            raise RuntimeError(
+                "Invalid existing JSON store"
+            )
+
+    else:
+        records = {}
+
+    tasks = fetch_tasks(client, hours)
+
+    added = 0
+
+    for task in tasks:
+
+        number = task.get("number")
+
+        if not number:
+            raise RuntimeError(
+                "Catalog Task number missing"
+            )
+
+        # Preserve tickets already being processed.
+        if (
+            number in records
+            and records[number].get("status")
+            != "path_missing"
+        ):
+            print(f"{number}: Already stored")
+            continue
+
+        variables = fetch_form_fields(task)
+
+        paths = find_folder_paths(variables)
+
+        records[number] = {
+
+            "status": (
+                "pending" if paths else "path_missing"
+            ),
+
+            "folder_paths": paths,
+
+            "migration": display_value(
+                task.get("short_description")
+            ),
+
+            "assignment_group": display_value(
+                task.get("assignment_group")
+            ),
+
+            "request_item": display_value(
+                task.get("request_item.number")
+                or task.get("request_item")
+            ),
+
+            "request": display_value(
+                task.get("request.number")
+            ),
+
+            "approval": raw_value(
+                task.get("request_item.approval")
+            ),
+
+            "assigned_at_utc": parse_datetime(
+                task.get(ARRIVAL_FIELD)
+            ).isoformat(),
+
+            "task_sys_id": raw_value(
+                task.get("sys_id")
+            ),
+
+            "fetched_at_utc": datetime.now(
+                timezone.utc
+            ).isoformat()
+        }
+
+        added += 1
+
+        print(
+            f"{number}: "
+            f"{len(paths)} folder path(s) found"
+        )
+
+    # Save only after the complete retrieval and
+    # validation process succeeds.
+    save(records)
+
+    print("\nEXECUTION SUMMARY")
+    print("=" * 50)
+
+    print("Matching tickets:", len(tasks))
+    print("New or updated tickets:", added)
+    print("Total stored tickets:", len(records))
+
+
+# ==========================================================
+# 12. MAIN EXECUTION
+# ==========================================================
 
 def main():
-    parser = argparse.ArgumentParser(description="Fetch Spotfire migration tickets.")
-    parser.add_argument("--task", help="check one ticket without saving anything")
-    parser.add_argument("--hours", type=int, default=24, help="how far back to look")
+
+    parser = argparse.ArgumentParser(
+        description="Spotfire Migration Automation"
+    )
+
+    parser.add_argument(
+        "--task",
+        help="Inspect one Catalog Task"
+    )
+
+    parser.add_argument(
+        "--hours",
+        type=int,
+        default=24
+    )
+
+    parser.add_argument(
+        "--save-reference",
+        action="store_true",
+        help="Save inspected ticket as JSON"
+    )
+
     args = parser.parse_args()
+
     if args.hours < 1:
-        parser.error("--hours must be at least 1")
+        parser.error(
+            "--hours must be at least 1"
+        )
+
+    if args.save_reference and not args.task:
+        parser.error(
+            "--save-reference requires --task"
+        )
+
+    client = None
 
     try:
+
         client = ServiceNowClient()
+
         if args.task:
-            inspect_task(client, args.task.strip().upper())
+
+            inspect_task(
+                client,
+                args.task.strip().upper(),
+                args.save_reference
+            )
+
         else:
+
             run(client, args.hours)
-    except (RuntimeError, ValueError, requests.RequestException) as error:
-        sys.exit(f"ERROR: {error}")
+
+    except (
+        RuntimeError,
+        ValueError,
+        requests.RequestException
+    ) as error:
+
+        print(
+            f"\nERROR: {error}",
+            file=sys.stderr
+        )
+
+        return 1
+
+    finally:
+
+        if client:
+            client.close()
+
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
