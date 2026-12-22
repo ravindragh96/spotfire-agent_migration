@@ -1,79 +1,50 @@
-import os
+
 import json
+import argparse
+import re
 import requests
-from dotenv import load_dotenv
 
-load_dotenv()
+from pathlib import Path
 
-# ==========================================================
-# CONNECTION CONFIGURATION
-# ==========================================================
-
-TOKEN_URL = "https://stageauth.sso.geaerospace.com/fss/as/token.oauth2"
-# QUERY_URL = os.getenv("SN_BASE_URL")
-url = "https://api-ext.stage.apps.geaerospace.com/aerospace/servicenowqa/v1/custom_get_requests/query"
-
-CLIENT_ID = os.getenv("SN_CLIENT_ID")
-CLIENT_SECRET = os.getenv("SN_CLIENT_SECRET")
-FUNCTIONAL_SSO = os.getenv("SN_FUNCTIONAL_SSO")
-TABLE = os.getenv("SN_TABLE_NAME")
-
-# ==========================================================
-# STEP 1: GENERATE ACCESS TOKEN
-# ==========================================================
-
-def get_token():
-
-    params = {
-        "grant_type": "client_credentials",
-        "scope": "api"
-    }
-
-    headers = {
-        "Accept": "application/json",
-        "Content-Type": "application/x-www-form-urlencoded"
-    }
-
-    response = requests.post(
-        TOKEN_URL,
-        params=params,
-        auth=(CLIENT_ID, CLIENT_SECRET),
-        headers=headers,
-        timeout=30,
-        allow_redirects=False
-    )
-
-    print("Request Method:", response.request.method)
-    print("Endpoint:",response.url)
-    print("Status Code:",response.status_code)
-    # print("Allowed Methods:", response.headers.get("Allow"))
-    # print("ResponseBody:", response.text)
-
-
-    print("Token API Status:", response.status_code)
-
-   
-
-    if response.status_code != 200:
-        raise RuntimeError(
-            f"Token generation failed: {response.status_code}{response.text}"
-        )
-
-    token = response.json().get("access_token")
-
-    if not token:
-        raise RuntimeError("Access token not found")
-
-    print("Access token generated successfully")
-
-    return token
+from servicenow_client import (
+    get_token,
+    QUERY_URL,
+    FUNCTIONAL_SSO
+)
 
 
 # ==========================================================
-# STEP 2: FETCH ACTIVE INCIDENTS
+# CONFIGURATION
 # ==========================================================
 
-def fetch_incidents(token):
+ASSIGNMENT_GROUP = "@Aerospace spotfire ops"
+
+ITEM_NAME = "Spotfire Migration Request"
+
+SHORT_DESCRIPTION = (
+    "Spotfire Migration - Non-Vault: Non-Prod to Prod"
+)
+
+REFERENCE_TASK = "SCTASK00201581"
+
+PAGE_LIMIT = 100
+MAX_PAGES = 100
+
+OUTPUT_DIR = Path(__file__).resolve().parent / "output"
+
+
+# ==========================================================
+# GENERIC GET REQUEST
+# ==========================================================
+
+def fetch_records(
+    token,
+    table,
+    encoded_query,
+    fields=None,
+    limit=100,
+    offset=0
+):
 
     headers = {
         "Authorization": f"Bearer {token}",
@@ -83,45 +54,257 @@ def fetch_incidents(token):
 
     params = {
         "sso": FUNCTIONAL_SSO,
-        "table": "sc_req_item",
-        "encoded_query":"assignment_group.name=@Aerospace spotfire ops",
-        "fields":["number=RITM00235090","req_id=REQ00225592"],
-        "offset": 0,
-        "limit": 1,
-        "view_type": "display",
+        "table": table,
+        "encoded_query": encoded_query,
+        "offset": offset,
+        "limit": limit,
+        "view_type": "display"
     }
 
+    if fields:
+        params["fields"] = ",".join(fields)
+
     response = requests.get(
-        url=url,
+        url=QUERY_URL,
         headers=headers,
         params=params,
         timeout=60,
         allow_redirects=False
     )
 
+    print("\nTable:", table)
+    print("Encoded Query:", encoded_query)
     print("ServiceNow API Status:", response.status_code)
-    print("Request URL:", response.url)
+    print("Endpoint:", QUERY_URL)
     print("Allowed Methods:", response.headers.get("Allow"))
-    print("base url:", url)
 
     if response.status_code != 200:
 
-        print("Allowed Methods:", response.headers.get("Allow"))
+        if response.status_code == 403:
+            print(
+                "Access forbidden. Verify gateway "
+                "permissions and table access."
+            )
 
         raise RuntimeError(
-            f"GET request failed: {response.status_code}{response.text}"
+            f"GET request failed: HTTP {response.status_code}"
         )
 
-    print("ServiceNow QA connection successful")
+    print("ServiceNow QA request successful")
 
-    return response.json()
+    data = response.json()
+
+    if not isinstance(data.get("results"), list):
+        raise RuntimeError(
+            "Expected results list in API response"
+        )
+
+    return data
+
+
+# ==========================================================
+# TEST 1: EXISTING WORKING TABLE
+# ==========================================================
+
+def test_request_item(token):
+
+    return fetch_records(
+        token=token,
+        table="sc_req_item",
+        encoded_query=(
+            f"assignment_group.name={ASSIGNMENT_GROUP}"
+        ),
+        limit=1
+    )
+
+
+# ==========================================================
+# TEST 2: FETCH REFERENCE CATALOG TASK
+# ==========================================================
+
+def fetch_reference_task(token, number):
+
+    data = fetch_records(
+        token=token,
+        table="sc_task",
+        encoded_query=f"number={number}",
+        limit=1
+    )
+
+    records = data["results"]
+
+    if len(records) != 1:
+        raise RuntimeError("Reference ticket not found")
+
+    if records[0].get("number") != number:
+        raise RuntimeError("Unexpected ticket returned")
+
+    return data
+
+
+# ==========================================================
+# BUILD KUSHAL'S MIGRATION FILTER
+# ==========================================================
+
+def build_migration_query(hours=24):
+
+    return (
+        f"assignment_group.name={ASSIGNMENT_GROUP}"
+        f"^request_item.cat_item.name={ITEM_NAME}"
+        f"^short_description={SHORT_DESCRIPTION}"
+        f"^sys_updated_on>=javascript:gs.hoursAgoStart({hours})"
+    )
+
+
+# ==========================================================
+# FETCH ALL MIGRATION CANDIDATES
+# ==========================================================
+
+def fetch_migration_tickets(token, hours=24):
+
+    query = build_migration_query(hours)
+
+    all_records = []
+    offset = 0
+
+    for page in range(MAX_PAGES):
+
+        print(f"\nFetching page {page + 1}")
+
+        data = fetch_records(
+            token=token,
+            table="sc_task",
+            encoded_query=query,
+            limit=PAGE_LIMIT,
+            offset=offset
+        )
+
+        records = data["results"]
+
+        all_records.extend(records)
+
+        pagination = data.get("pagination") or {}
+
+        next_offset = pagination.get("next_offset")
+
+        if next_offset is None:
+
+            if not pagination and len(records) >= PAGE_LIMIT:
+                raise RuntimeError(
+                    "Pagination metadata missing"
+                )
+
+            break
+
+        next_offset = int(next_offset)
+
+        if next_offset <= offset:
+            raise RuntimeError("Invalid pagination offset")
+
+        offset = next_offset
+
+    else:
+        raise RuntimeError("Maximum page limit reached")
+
+    # Validate Open state, group and migration description.
+    eligible = []
+
+    for record in all_records:
+
+        state = str(
+            record.get("state", "")
+        ).strip().casefold()
+
+        group = str(
+            record.get("assignment_group", "")
+        ).strip().casefold()
+
+        description = str(
+            record.get("short_description", "")
+        ).strip()
+
+        if (
+            state == "open"
+            and group == ASSIGNMENT_GROUP.casefold()
+            and description == SHORT_DESCRIPTION
+        ):
+            eligible.append(record)
+
+    return {
+        "table": "sc_task",
+        "encoded_query": query,
+        "total_fetched": len(all_records),
+        "total_candidates": len(eligible),
+        "results": eligible
+    }
+
+
+# ==========================================================
+# SAVE RESULTS IN JSON
+# ==========================================================
+
+def save_json(data, filename):
+
+    OUTPUT_DIR.mkdir(
+        parents=True,
+        exist_ok=True
+    )
+
+    file_path = OUTPUT_DIR / filename
+    temp_path = file_path.with_suffix(".tmp")
+
+    with open(
+        temp_path,
+        "w",
+        encoding="utf-8"
+    ) as file:
+
+        json.dump(
+            data,
+            file,
+            indent=4,
+            ensure_ascii=False
+        )
+
+    temp_path.replace(file_path)
+
+    print("\nJSON saved successfully")
+    print("File:", file_path)
 
 
 # ==========================================================
 # MAIN EXECUTION
 # ==========================================================
 
-if __name__ == "__main__":
+def main():
+
+    parser = argparse.ArgumentParser()
+
+    mode = parser.add_mutually_exclusive_group()
+
+    mode.add_argument(
+        "--test",
+        action="store_true"
+    )
+
+    mode.add_argument("--task")
+
+    parser.add_argument(
+        "--hours",
+        type=int,
+        default=24
+    )
+
+    args = parser.parse_args()
+
+    if args.hours < 1:
+        parser.error("--hours must be positive")
+
+    if args.task:
+        args.task = args.task.strip().upper()
+
+        if not re.fullmatch(r"SCTASK\d+", args.task):
+            parser.error("Invalid Catalog Task number")
 
     try:
 
@@ -132,18 +315,54 @@ if __name__ == "__main__":
         token = get_token()
 
         print("\n" + "=" * 50)
-        print("STEP 2: Fetch ServiceNow Incidents")
+        print("STEP 2: ServiceNow Record Retrieval")
         print("=" * 50)
 
-        result = fetch_incidents(token)
+        if args.test:
 
-        print("\nIncident Records:")
-        print(json.dumps(result, indent=4))
+            result = test_request_item(token)
 
-        records = result.get("results", [])
+            save_json(
+                result,
+                "request_item_test.json"
+            )
 
-        print("\nTotal records fetched:", len(records))
+        elif args.task:
 
-    except Exception as e:
+            result = fetch_reference_task(
+                token,
+                args.task
+            )
 
-        print("\nExecution failed:", str(e))
+            save_json(
+                result,
+                "reference_ticket.json"
+            )
+
+        else:
+
+            result = fetch_migration_tickets(
+                token,
+                args.hours
+            )
+
+            save_json(
+                result,
+                "migration_tickets.json"
+            )
+
+        print(
+            "\nTotal records:",
+            len(result.get("results", []))
+        )
+
+        print("Execution completed successfully")
+
+    except Exception as error:
+
+        print("\nExecution failed:", error)
+        raise SystemExit(1)
+
+
+if __name__ == "__main__":
+    main()
